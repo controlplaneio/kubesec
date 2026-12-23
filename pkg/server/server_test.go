@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/x509"
@@ -14,7 +15,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/controlplaneio/kubesec/v2/pkg/ruler"
 	"go.uber.org/zap"
@@ -457,5 +461,245 @@ func TestScanHandlerDeduplicatesRuleQueryParams(t *testing.T) {
 	if len(repeated.Scoring.Passed) != len(single.Scoring.Passed) {
 		t.Fatalf("repeated query param duplicated passed entries: got %d, want %d",
 			len(repeated.Scoring.Passed), len(single.Scoring.Passed))
+	}
+}
+
+func TestScanHandlerEnforcesBodyAndDocumentLimits(t *testing.T) {
+	t.Run("exact body limit accepted and limit+1 returns 413", func(t *testing.T) {
+		exactBody := "file=" + testPodYAML
+		limits := DefaultLimits()
+		limits.MaxBodyBytes = int64(len(exactBody))
+
+		mux := newMuxWithLimits(zap.NewNop().Sugar(), "", offlineSchemaConfig(), limits)
+
+		recOK := newStatusCountingRecorder()
+		reqOK := httptest.NewRequest(http.MethodPost, "/scan", strings.NewReader(exactBody))
+		mux.ServeHTTP(recOK, reqOK)
+		if recOK.Code != http.StatusOK {
+			t.Fatalf("exact limit: got status %d, want %d (body=%s)", recOK.Code, http.StatusOK, recOK.Body.String())
+		}
+
+		recOver := newStatusCountingRecorder()
+		reqOver := httptest.NewRequest(http.MethodPost, "/scan", strings.NewReader(exactBody+"\n"))
+		mux.ServeHTTP(recOver, reqOver)
+		if recOver.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("limit+1: got status %d, want %d (body=%s)", recOver.Code, http.StatusRequestEntityTooLarge, recOver.Body.String())
+		}
+		if recOver.statusWrites != 1 {
+			t.Fatalf("limit+1: got %d status writes, want 1", recOver.statusWrites)
+		}
+	})
+
+	t.Run("oversized body returns 413 Request Entity Too Large", func(t *testing.T) {
+		limits := DefaultLimits()
+		limits.MaxBodyBytes = 128
+
+		mux := newMuxWithLimits(zap.NewNop().Sugar(), "", offlineSchemaConfig(), limits)
+		rec := newStatusCountingRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/scan", strings.NewReader("file="+strings.Repeat("a", 200)))
+		mux.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("got status %d, want %d (body=%s)", rec.Code, http.StatusRequestEntityTooLarge, rec.Body.String())
+		}
+		if rec.statusWrites != 1 {
+			t.Fatalf("got %d status writes, want 1", rec.statusWrites)
+		}
+	})
+
+	t.Run("excess YAML documents return 413", func(t *testing.T) {
+		limits := DefaultLimits()
+		limits.Decode.MaxDocuments = 2
+
+		mux := newMuxWithLimits(zap.NewNop().Sugar(), "", offlineSchemaConfig(), limits)
+		rec := newStatusCountingRecorder()
+		body := strings.Repeat(testPodYAML+"\n---\n", 4)
+		req := httptest.NewRequest(http.MethodPost, "/scan", strings.NewReader(body))
+		mux.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("got status %d, want %d (body=%s)", rec.Code, http.StatusRequestEntityTooLarge, rec.Body.String())
+		}
+		if rec.statusWrites != 1 {
+			t.Fatalf("got %d status writes, want 1", rec.statusWrites)
+		}
+	})
+
+	t.Run("excess expanded List resources return 413", func(t *testing.T) {
+		limits := DefaultLimits()
+		limits.Decode.MaxResources = 2
+
+		listBody := `{"apiVersion":"v1","kind":"List","items":[` +
+			`{"apiVersion":"v1","kind":"Pod","metadata":{"name":"p1"}},` +
+			`{"apiVersion":"v1","kind":"Pod","metadata":{"name":"p2"}},` +
+			`{"apiVersion":"v1","kind":"Pod","metadata":{"name":"p3"}}` +
+			`]}`
+
+		mux := newMuxWithLimits(zap.NewNop().Sugar(), "", offlineSchemaConfig(), limits)
+		rec := newStatusCountingRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/scan", strings.NewReader(listBody))
+		mux.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("got status %d, want %d (body=%s)", rec.Code, http.StatusRequestEntityTooLarge, rec.Body.String())
+		}
+		if rec.statusWrites != 1 {
+			t.Fatalf("got %d status writes, want 1", rec.statusWrites)
+		}
+	})
+
+	t.Run("expired request deadline returns 504 Gateway Timeout", func(t *testing.T) {
+		mux := newMux(zap.NewNop().Sugar(), "", offlineSchemaConfig())
+		rec := newStatusCountingRecorder()
+		ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+		defer cancel()
+		req := httptest.NewRequest(http.MethodPost, "/scan", strings.NewReader(testPodYAML)).WithContext(ctx)
+		mux.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusGatewayTimeout {
+			t.Fatalf("got status %d, want %d (body=%s)", rec.Code, http.StatusGatewayTimeout, rec.Body.String())
+		}
+		if rec.statusWrites != 1 {
+			t.Fatalf("got %d status writes, want 1", rec.statusWrites)
+		}
+	})
+
+	t.Run("client cancellation stops cleanly without writing 400", func(t *testing.T) {
+		mux := newMux(zap.NewNop().Sugar(), "", offlineSchemaConfig())
+		rec := newStatusCountingRecorder()
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		req := httptest.NewRequest(http.MethodPost, "/scan", strings.NewReader(testPodYAML)).WithContext(ctx)
+		mux.ServeHTTP(rec, req)
+
+		if rec.statusWrites != 0 {
+			t.Fatalf("got %d status writes on canceled request, want 0 (code=%d body=%q)", rec.statusWrites, rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("deeply nested JSON returns 413", func(t *testing.T) {
+		mux := newMux(zap.NewNop().Sugar(), "", offlineSchemaConfig())
+		rec := newStatusCountingRecorder()
+		deepJSON := strings.Repeat(`{"a":`, 5000) + `1` + strings.Repeat(`}`, 5000)
+		req := httptest.NewRequest(http.MethodPost, "/scan", strings.NewReader(deepJSON))
+		mux.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("got status %d, want %d (body=%s)", rec.Code, http.StatusRequestEntityTooLarge, rec.Body.String())
+		}
+		if rec.statusWrites != 1 {
+			t.Fatalf("got %d status writes, want 1", rec.statusWrites)
+		}
+	})
+
+	t.Run("YAML scalar-alias amplification returns 413", func(t *testing.T) {
+		mux := newMux(zap.NewNop().Sugar(), "", offlineSchemaConfig())
+		rec := newStatusCountingRecorder()
+		bigStr := strings.Repeat("A", 200*1024)
+		var b strings.Builder
+		b.WriteString("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: bomb\ndata:\n  seed: &big \"")
+		b.WriteString(bigStr)
+		b.WriteString("\"\n  refs:\n")
+		for i := 0; i < 600; i++ {
+			b.WriteString("  - *big\n")
+		}
+		req := httptest.NewRequest(http.MethodPost, "/scan", strings.NewReader(b.String()))
+		mux.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("got status %d, want %d (body=%s)", rec.Code, http.StatusRequestEntityTooLarge, rec.Body.String())
+		}
+		if rec.statusWrites != 1 {
+			t.Fatalf("got %d status writes, want 1", rec.statusWrites)
+		}
+	})
+}
+
+func TestScanHandlerReusesSchemaValidatorAcrossRequests(t *testing.T) {
+	var fetches atomic.Int32
+	schemaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fetches.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"type":"object"}`))
+	}))
+	defer schemaSrv.Close()
+
+	cfg := ruler.NewDefaultSchemaConfig()
+	cfg.Locations = []string{schemaSrv.URL + "/{{ .ResourceKind }}.json"}
+	mux := newMuxWithLimits(zap.NewNop().Sugar(), "", cfg, DefaultLimits())
+
+	// 5 sequential requests must fetch the schema only once.
+	for i := 0; i < 5; i++ {
+		rec := newStatusCountingRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/scan", strings.NewReader(testPodYAML))
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("sequential request %d: got status %d, want 200 (body=%s)", i, rec.Code, rec.Body.String())
+		}
+	}
+	if got := fetches.Load(); got != 1 {
+		t.Fatalf("got %d schema fetches across 5 sequential requests, want 1", got)
+	}
+
+	// 10 concurrent requests against the warm validator must remain race-free and add zero fetches.
+	var wg sync.WaitGroup
+	errCh := make(chan error, 10)
+	for i := 0; i < 10; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rec := newStatusCountingRecorder()
+			req := httptest.NewRequest(http.MethodPost, "/scan", strings.NewReader(testPodYAML))
+			mux.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				errCh <- errors.New(rec.Body.String())
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent request failed: %v", err)
+	}
+	if got := fetches.Load(); got != 1 {
+		t.Fatalf("got %d schema fetches after concurrent warm requests, want 1", got)
+	}
+}
+
+func TestScanHandlerEnforcesScanTimeoutOnSlowSchemaServer(t *testing.T) {
+	unblock := make(chan struct{})
+	slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-unblock:
+		case <-time.After(2 * time.Second):
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"type":"object"}`))
+	}))
+	t.Cleanup(func() {
+		close(unblock)
+		slowSrv.Close()
+	})
+
+	cfg := ruler.NewDefaultSchemaConfig()
+	cfg.Locations = []string{slowSrv.URL + "/{{ .ResourceKind }}.json"}
+	limits := DefaultLimits()
+	limits.ScanTimeout = 60 * time.Millisecond
+	mux := newMuxWithLimits(zap.NewNop().Sugar(), "", cfg, limits)
+
+	start := time.Now()
+	rec := newStatusCountingRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/scan", strings.NewReader(testPodYAML))
+	mux.ServeHTTP(rec, req)
+	elapsed := time.Since(start)
+
+	if rec.Code != http.StatusGatewayTimeout {
+		t.Fatalf("got status %d, want %d (body=%s)", rec.Code, http.StatusGatewayTimeout, rec.Body.String())
+	}
+	if rec.statusWrites != 1 {
+		t.Fatalf("got %d status writes, want 1", rec.statusWrites)
+	}
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("slow schema timeout took %v, expected prompt 504 near %v", elapsed, limits.ScanTimeout)
 	}
 }

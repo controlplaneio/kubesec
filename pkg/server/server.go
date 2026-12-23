@@ -195,10 +195,51 @@ func healthHandler(logger *zap.SugaredLogger) http.HandlerFunc {
 	}
 }
 
+const (
+	// DefaultMaxBodyBytes bounds the raw HTTP request payload accepted by / and /scan.
+	DefaultMaxBodyBytes int64 = 10 << 20 // 10 MiB
+	// DefaultMaxDocuments bounds physical YAML/JSON documents decoded per HTTP request.
+	DefaultMaxDocuments = 256
+	// DefaultMaxResources bounds total emitted resources (including expanded List items).
+	DefaultMaxResources = 256
+	// DefaultMaxListDepth bounds nested List expansion depth.
+	DefaultMaxListDepth = 8
+	// DefaultMaxJSONBytes bounds cumulative normalized JSON size across a scan.
+	DefaultMaxJSONBytes int64 = 32 << 20 // 32 MiB
+	// DefaultScanTimeout bounds per-request scan execution time.
+	DefaultScanTimeout = 30 * time.Second
+)
+
+// Limits configures per-request resource budgets for the HTTP server.
+type Limits struct {
+	MaxBodyBytes int64
+	Decode       ruler.DecodeLimits
+	ScanTimeout  time.Duration
+}
+
+// DefaultLimits returns conservative resource budgets for HTTP scanning.
+func DefaultLimits() Limits {
+	return Limits{
+		MaxBodyBytes: DefaultMaxBodyBytes,
+		Decode: ruler.DecodeLimits{
+			MaxDocuments: DefaultMaxDocuments,
+			MaxResources: DefaultMaxResources,
+			MaxListDepth: DefaultMaxListDepth,
+			MaxJSONBytes: DefaultMaxJSONBytes,
+		},
+		ScanTimeout: DefaultScanTimeout,
+	}
+}
+
 func newMux(logger *zap.SugaredLogger, keypath string, schemaConfig ruler.SchemaConfig) *http.ServeMux {
+	return newMuxWithLimits(logger, keypath, schemaConfig, DefaultLimits())
+}
+
+func newMuxWithLimits(logger *zap.SugaredLogger, keypath string, schemaConfig ruler.SchemaConfig, limits Limits) *http.ServeMux {
+	schemaValidator := ruler.NewSchemaValidator(schemaConfig)
 	mux := http.NewServeMux()
-	mux.Handle("/", scanHandler(logger, keypath, schemaConfig))
-	mux.Handle("/scan", scanHandler(logger, keypath, schemaConfig))
+	mux.Handle("/", scanHandler(logger, keypath, schemaConfig, schemaValidator, limits))
+	mux.Handle("/scan", scanHandler(logger, keypath, schemaConfig, schemaValidator, limits))
 	mux.Handle("/metrics", promhttp.Handler())
 	mux.HandleFunc("/healthz", healthHandler(logger))
 	return mux
@@ -216,11 +257,12 @@ func ListenAndServe(
 	mux := newMux(logger, keypath, schemaConfig)
 
 	srv := &http.Server{
-		Addr:         addr,
-		Handler:      mux,
-		ReadTimeout:  5 * time.Second,
-		WriteTimeout: 1 * time.Minute,
-		IdleTimeout:  15 * time.Second,
+		Addr:              addr,
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       5 * time.Second,
+		WriteTimeout:      1 * time.Minute,
+		IdleTimeout:       15 * time.Second,
 	}
 
 	logger.Infof("Starting HTTP server on %s", addr)
@@ -284,7 +326,7 @@ func retrieveRequestData(r *http.Request) ([]byte, error) {
 	return bytes.TrimPrefix(body, []byte("file=")), nil
 }
 
-func scanHandler(logger *zap.SugaredLogger, keypath string, schemaConfig ruler.SchemaConfig) http.Handler {
+func scanHandler(logger *zap.SugaredLogger, keypath string, schemaConfig ruler.SchemaConfig, schemaValidator *ruler.SchemaValidator, limits Limits) http.Handler {
 	return errorHandler(logger, func(w http.ResponseWriter, r *http.Request) *httpError {
 		if r.Method == http.MethodGet {
 			http.Redirect(w, r, "https://kubesec.io", http.StatusSeeOther)
@@ -297,9 +339,18 @@ func scanHandler(logger *zap.SugaredLogger, keypath string, schemaConfig ruler.S
 				WithStatus(http.StatusInternalServerError)
 		}
 
+		if limits.MaxBodyBytes > 0 && r.Body != nil {
+			r.Body = http.MaxBytesReader(w, r.Body, limits.MaxBodyBytes)
+		}
+
 		const fileName = "API"
 		body, err := retrieveRequestData(r)
 		if err != nil {
+			var maxBytesErr *http.MaxBytesError
+			if errors.As(err, &maxBytesErr) {
+				return NewHTTPError("request body too large").
+					WithStatus(http.StatusRequestEntityTooLarge).Wrap(err)
+			}
 			return WrapHTTPError(err).WithStatus(http.StatusBadRequest)
 		}
 
@@ -315,9 +366,40 @@ func scanHandler(logger *zap.SugaredLogger, keypath string, schemaConfig ruler.S
 		if err != nil {
 			return WrapHTTPError(err).WithStatus(http.StatusBadRequest).Public()
 		}
-		reports, err := ruleset.Run(fileName, body, schemaConfig)
+
+		scanCtx := r.Context()
+		if limits.ScanTimeout > 0 {
+			var cancel context.CancelFunc
+			scanCtx, cancel = context.WithTimeout(scanCtx, limits.ScanTimeout)
+			defer cancel()
+		}
+
+		reports, err := ruleset.RunWithOptions(scanCtx, fileName, body, ruler.ScanOptions{
+			Schema:    schemaConfig,
+			Limits:    limits.Decode,
+			Validator: schemaValidator,
+		})
 		if err != nil {
+			var limitErr *ruler.InputLimitError
+			if errors.As(err, &limitErr) {
+				return WrapHTTPError(limitErr).WithStatus(http.StatusRequestEntityTooLarge).Public()
+			}
+			if errors.Is(err, context.DeadlineExceeded) {
+				return NewHTTPError("scan timed out").WithStatus(http.StatusGatewayTimeout).Wrap(err)
+			}
+			if errors.Is(err, context.Canceled) {
+				logger.Debugf("Scan request canceled by client: %v", err)
+				return nil
+			}
 			return WrapHTTPError(err).WithStatus(http.StatusBadRequest).Public() // pass through report error
+		}
+
+		if err := scanCtx.Err(); err != nil {
+			if errors.Is(err, context.DeadlineExceeded) {
+				return NewHTTPError("scan timed out").WithStatus(http.StatusGatewayTimeout).Wrap(err)
+			}
+			logger.Debugf("Scan request canceled before response write: %v", err)
+			return nil
 		}
 
 		if r.URL.Query().Get("in-toto") != "" {

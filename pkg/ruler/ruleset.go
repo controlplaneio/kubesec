@@ -2,6 +2,7 @@ package ruler
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -316,11 +317,49 @@ func NewRuleset(logger *zap.SugaredLogger, ruleIDs ...string) (*Ruleset, error) 
 	}, nil
 }
 
+// ScanOptions configures schema validation and resource limits for a scan.
+type ScanOptions struct {
+	Schema    SchemaConfig
+	Limits    DecodeLimits
+	Validator *SchemaValidator
+}
+
 func (rs *Ruleset) Run(fileName string, fileBytes []byte, schemaConfig SchemaConfig) ([]Report, error) {
+	return rs.RunContext(context.Background(), fileName, fileBytes, schemaConfig)
+}
+
+func (rs *Ruleset) RunContext(ctx context.Context, fileName string, fileBytes []byte, schemaConfig SchemaConfig) ([]Report, error) {
+	return rs.RunWithOptions(ctx, fileName, fileBytes, ScanOptions{Schema: schemaConfig})
+}
+
+func (rs *Ruleset) RunWithOptions(ctx context.Context, fileName string, fileBytes []byte, opts ScanOptions) ([]Report, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	reports := make([]Report, 0)
 
-	err := decodeManifestBytes(fileBytes, func(data []byte) error {
-		report := rs.generateReport(fileName, data, schemaConfig)
+	var sv *SchemaValidator
+	if !opts.Schema.DisableValidation {
+		if opts.Validator != nil {
+			sv = opts.Validator
+		} else {
+			sv = NewSchemaValidator(opts.Schema)
+		}
+	}
+
+	err := decodeManifestBytes(ctx, fileBytes, opts.Limits, func(data []byte) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
+		report, err := rs.generateReport(ctx, fileName, data, opts.Schema, sv)
+		if err != nil {
+			return err
+		}
 		reports = append(reports, report)
 		return nil
 	})
@@ -413,7 +452,11 @@ func containsRule(rules []RuleRef, newRule RuleRef) bool {
 	return false
 }
 
-func (rs *Ruleset) generateReport(fileName string, json []byte, schemaConfig SchemaConfig) Report {
+func (rs *Ruleset) generateReport(ctx context.Context, fileName string, json []byte, schemaConfig SchemaConfig, sv *SchemaValidator) (Report, error) {
+	if err := ctx.Err(); err != nil {
+		return Report{}, err
+	}
+
 	report := Report{
 		Object:   getObjectName(json),
 		FileName: fileName,
@@ -429,29 +472,44 @@ func (rs *Ruleset) generateReport(fileName string, json []byte, schemaConfig Sch
 
 	// validate resource with kubeconform
 	if !schemaConfig.DisableValidation {
-		report = validateSchema(report, json, schemaConfig)
+		var err error
+		report, err = sv.validate(ctx, report, json)
+		if err != nil {
+			return report, err
+		}
 		if report.Message != "" {
 			report.Valid = false
-			return report
+			return report, nil
 		}
 	}
 
 	// check kubesec rules
-	return rs.checkRules(report, json)
+	return rs.checkRules(ctx, report, json)
 }
 
 // checkRules checks the resource against the kubesec rules
 // and updates the provided Report.
-func (rs *Ruleset) checkRules(report Report, json []byte) Report {
+func (rs *Ruleset) checkRules(ctx context.Context, report Report, json []byte) (Report, error) {
+	if err := ctx.Err(); err != nil {
+		return report, err
+	}
+
 	// run rules in parallel
 	ch := make(chan RuleRef, len(rs.Rules))
 	var wg sync.WaitGroup
 	for _, rule := range rs.Rules {
+		if ctx.Err() != nil {
+			break
+		}
 		wg.Add(1)
-		go eval(json, rule, ch, &wg)
+		go eval(ctx, json, rule, ch, &wg)
 	}
 	wg.Wait()
 	close(ch)
+
+	if err := ctx.Err(); err != nil {
+		return report, err
+	}
 
 	// collect results
 	var appliedRules int
@@ -491,11 +549,15 @@ func (rs *Ruleset) checkRules(report Report, json []byte) Report {
 	sort.Sort(RuleRefCustomOrder(report.Scoring.Passed))
 	sort.Sort(RuleRefCustomOrder(report.Scoring.Advise))
 
-	return report
+	return report, nil
 }
 
-func eval(json []byte, rule Rule, ch chan RuleRef, wg *sync.WaitGroup) {
+func eval(ctx context.Context, json []byte, rule Rule, ch chan RuleRef, wg *sync.WaitGroup) {
 	defer wg.Done()
+
+	if ctx.Err() != nil {
+		return
+	}
 
 	containers, err := rule.Eval(json)
 

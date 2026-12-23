@@ -1,6 +1,7 @@
 package ruler
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
@@ -242,7 +243,7 @@ data:
     world
 `
 		var docs [][]byte
-		err := decodeManifestBytes([]byte(input), func(b []byte) error {
+		err := decodeManifestBytes(context.Background(), []byte(input), DecodeLimits{}, func(b []byte) error {
 			docs = append(docs, b)
 			return nil
 		})
@@ -299,7 +300,7 @@ spec:
 			"apiVersion: v1\nkind: List\nitems: []\n",
 			`{"apiVersion":"v1","kind":"List","items":[]}`,
 		} {
-			err := decodeManifestBytes([]byte(raw), func([]byte) error { return nil })
+			err := decodeManifestBytes(context.Background(), []byte(raw), DecodeLimits{}, func([]byte) error { return nil })
 			var invErr *InvalidInputError
 			if !errors.As(err, &invErr) {
 				t.Errorf("input %q: got err=%v, want *InvalidInputError", raw, err)
@@ -309,7 +310,7 @@ spec:
 
 	t.Run("empty JSON object {} emits one document", func(t *testing.T) {
 		var docs [][]byte
-		err := decodeManifestBytes([]byte("{}\n"), func(b []byte) error {
+		err := decodeManifestBytes(context.Background(), []byte("{}\n"), DecodeLimits{}, func(b []byte) error {
 			docs = append(docs, b)
 			return nil
 		})
@@ -324,7 +325,7 @@ spec:
 	t.Run("float64 YAML map keys preserve full 64-bit precision", func(t *testing.T) {
 		input := "1.0000001: a\n1.0000002: b\n"
 		var docs [][]byte
-		err := decodeManifestBytes([]byte(input), func(b []byte) error {
+		err := decodeManifestBytes(context.Background(), []byte(input), DecodeLimits{}, func(b []byte) error {
 			docs = append(docs, b)
 			return nil
 		})
@@ -339,7 +340,7 @@ spec:
 	t.Run("empty List or null items in doc 1 does not suppress doc 2", func(t *testing.T) {
 		input := "apiVersion: v1\nkind: List\nitems: []\n---\napiVersion: v1\nkind: List\nitems: null\n---\n" + evilPodYAML
 		var docs [][]byte
-		err := decodeManifestBytes([]byte(input), func(b []byte) error {
+		err := decodeManifestBytes(context.Background(), []byte(input), DecodeLimits{}, func(b []byte) error {
 			docs = append(docs, b)
 			return nil
 		})
@@ -365,7 +366,7 @@ items:
           image: nginx
 `
 		var docs [][]byte
-		err := decodeManifestBytes([]byte(input), func(b []byte) error {
+		err := decodeManifestBytes(context.Background(), []byte(input), DecodeLimits{}, func(b []byte) error {
 			docs = append(docs, b)
 			return nil
 		})
@@ -433,7 +434,7 @@ items:
 
 	t.Run("preserves exact YAML error for form-prefix-not-file.json regression", func(t *testing.T) {
 		input := "not-file={\n  \"apiVersion\": \"v1\",\n  \"kind\": \"Pod\"\n}\n"
-		err := decodeManifestBytes([]byte(input), func([]byte) error { return nil })
+		err := decodeManifestBytes(context.Background(), []byte(input), DecodeLimits{}, func([]byte) error { return nil })
 		if err == nil {
 			t.Fatal("expected error")
 		}
@@ -469,7 +470,7 @@ e: &e [*d,*d,*d,*d,*d,*d,*d,*d,*d]
 
 		for _, tc := range badInputs {
 			t.Run(tc.name, func(t *testing.T) {
-				err := decodeManifestBytes([]byte(tc.input), func([]byte) error { return nil })
+				err := decodeManifestBytes(context.Background(), []byte(tc.input), DecodeLimits{}, func([]byte) error { return nil })
 				if err == nil {
 					t.Errorf("expected error for %s, got nil", tc.name)
 				}
