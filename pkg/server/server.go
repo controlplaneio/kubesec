@@ -67,9 +67,19 @@ var (
 	_ HTTPError = &httpError{}
 )
 
-func (he *httpError) Error() string { return he.err.Error() }
+func (he *httpError) Error() string {
+	if he == nil || he.err == nil {
+		return ""
+	}
+	return he.err.Error()
+}
 
-func (he *httpError) Unwrap() error { return he.err }
+func (he *httpError) Unwrap() error {
+	if he == nil {
+		return nil
+	}
+	return he.err
+}
 
 func (he *httpError) Wrap(err error) *httpError {
 	if he == nil {
@@ -80,6 +90,9 @@ func (he *httpError) Wrap(err error) *httpError {
 }
 
 func (he *httpError) Msg() string {
+	if he == nil {
+		return ""
+	}
 	// if a public message is set
 	if he.msg != "" {
 		return he.msg
@@ -95,11 +108,20 @@ func (he *httpError) Msg() string {
 		return "Forbidden"
 	case http.StatusNotFound:
 		return "Not Found"
+	case http.StatusRequestEntityTooLarge:
+		return "Request Entity Too Large"
+	case http.StatusGatewayTimeout:
+		return "Gateway Timeout"
 	default:
 		return "Internal Server Error"
 	}
 }
-func (he *httpError) Status() int { return he.statusCode }
+func (he *httpError) Status() int {
+	if he == nil {
+		return http.StatusOK
+	}
+	return he.statusCode
+}
 
 // In wrapping error treat all httpError types as nil-able
 func WrapHTTPError(err error) *httpError {
@@ -138,8 +160,8 @@ func (he *httpError) WithMsg(msg string) *httpError {
 }
 
 func (he *httpError) Public() *httpError {
-	if he == nil {
-		return nil
+	if he == nil || he.err == nil {
+		return he
 	}
 	he.msg = he.err.Error()
 	return he
@@ -155,14 +177,31 @@ func (he *httpError) Private() *httpError {
 
 // errorHandler allows for writing a handler which can return an error then this
 // function can handle it generically conforming to http.HandlerFunc.
-func errorHandler(logger *zap.SugaredLogger, f func(http.ResponseWriter, *http.Request) HTTPError) http.HandlerFunc {
+func errorHandler(logger *zap.SugaredLogger, f func(http.ResponseWriter, *http.Request) *httpError) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		httpError := f(w, r)
-		if httpError != nil {
-			logger.Errorf("%s %+v", httpError.Msg(), httpError.Error())
-			http.Error(w, httpError.Msg(), httpError.Status())
+		if httpErr := f(w, r); httpErr != nil {
+			logger.Errorf("%s %+v", httpErr.Msg(), httpErr.Error())
+			http.Error(w, httpErr.Msg(), httpErr.Status())
 		}
 	}
+}
+
+func healthHandler(logger *zap.SugaredLogger) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		if _, err := io.WriteString(w, "OK\n"); err != nil {
+			logger.Errorf("Writing health response failed: %v", err)
+		}
+	}
+}
+
+func newMux(logger *zap.SugaredLogger, keypath string, schemaConfig ruler.SchemaConfig) *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.Handle("/", scanHandler(logger, keypath, schemaConfig))
+	mux.Handle("/scan", scanHandler(logger, keypath, schemaConfig))
+	mux.Handle("/metrics", promhttp.Handler())
+	mux.HandleFunc("/healthz", healthHandler(logger))
+	return mux
 }
 
 // ListenAndServe starts a web server and waits for SIGTERM
@@ -174,16 +213,7 @@ func ListenAndServe(
 	keypath string,
 	schemaConfig ruler.SchemaConfig,
 ) {
-
-	mux := http.DefaultServeMux
-	mux.Handle("/", scanHandler(logger, keypath, schemaConfig))
-	mux.Handle("/scan", scanHandler(logger, keypath, schemaConfig))
-	mux.Handle("/metrics", promhttp.Handler())
-	mux.HandleFunc("/healthz", errorHandler(logger, func(w http.ResponseWriter, r *http.Request) HTTPError {
-		w.WriteHeader(http.StatusOK)
-		_, err := w.Write([]byte("OK\n"))
-		return WrapHTTPError(err)
-	}))
+	mux := newMux(logger, keypath, schemaConfig)
 
 	srv := &http.Server{
 		Addr:         addr,
@@ -238,28 +268,24 @@ func retrieveRequestData(r *http.Request) ([]byte, error) {
 	// err := r.ParseForm()
 	// formData := r.Form.Get(formPrefix)
 
-	formPrefix := "file="
-	formPrefixLen := len(formPrefix)
+	if r.Body == nil {
+		return nil, nil
+	}
 
 	body, err := io.ReadAll(r.Body)
+	closeErr := r.Body.Close()
 	if err != nil {
-		return nil, errors.New("failed reading request body")
+		return nil, fmt.Errorf("failed reading request body: %w", err)
+	}
+	if closeErr != nil {
+		return nil, closeErr
 	}
 
-	if string(body[:formPrefixLen]) == formPrefix {
-		body = body[formPrefixLen:]
-	}
-
-	err = r.Body.Close()
-	if err != nil {
-		return nil, err
-	}
-
-	return body, nil
+	return bytes.TrimPrefix(body, []byte("file=")), nil
 }
 
 func scanHandler(logger *zap.SugaredLogger, keypath string, schemaConfig ruler.SchemaConfig) http.Handler {
-	return errorHandler(logger, func(w http.ResponseWriter, r *http.Request) HTTPError {
+	return errorHandler(logger, func(w http.ResponseWriter, r *http.Request) *httpError {
 		if r.Method == http.MethodGet {
 			http.Redirect(w, r, "https://kubesec.io", http.StatusSeeOther)
 			return nil
@@ -267,9 +293,8 @@ func scanHandler(logger *zap.SugaredLogger, keypath string, schemaConfig ruler.S
 
 		// fail early if no in-toto signing key is configured for this server
 		if r.URL.Query().Get("in-toto") != "" && keypath == "" {
-			logger.Errorf("Attempted to serve an in-toto payload but no key is available")
-			w.WriteHeader(http.StatusInternalServerError)
-			return NewHTTPError("attempted to serve an in-toto payload but no key is available")
+			return NewHTTPError("attempted to serve an in-toto payload but no key is available").
+				WithStatus(http.StatusInternalServerError)
 		}
 
 		const fileName = "API"
@@ -288,11 +313,7 @@ func scanHandler(logger *zap.SugaredLogger, keypath string, schemaConfig ruler.S
 		var payload interface{}
 		ruleset, err := ruler.NewRuleset(logger, ruleIDs...)
 		if err != nil {
-			w.WriteHeader(http.StatusBadRequest)
-			if _, err := w.Write([]byte(err.Error() + "\n")); err != nil {
-				logger.Errorf("Writing response failed %v", err)
-			}
-			return nil
+			return WrapHTTPError(err).WithStatus(http.StatusBadRequest).Public()
 		}
 		reports, err := ruleset.Run(fileName, body, schemaConfig)
 		if err != nil {
@@ -302,25 +323,29 @@ func scanHandler(logger *zap.SugaredLogger, keypath string, schemaConfig ruler.S
 		if r.URL.Query().Get("in-toto") != "" {
 			keyData, err := os.ReadFile(keypath)
 			if err != nil {
-				return NewHTTPError("attempted to serve an in-toto payload but the key is unavailable").Wrap(err)
+				return NewHTTPError("attempted to serve an in-toto payload but the key is unavailable").
+					WithStatus(http.StatusInternalServerError).Wrap(err)
 			}
 
 			privKey, err := parseEd25519PrivateKey(keyData)
 			if err != nil {
-				return NewHTTPError("failed to parse private key").Wrap(err)
+				return NewHTTPError("failed to parse private key").
+					WithStatus(http.StatusInternalServerError).Wrap(err)
 			}
 
 			signer := cryptoutil.NewED25519Signer(privKey)
 			keyID, err := signer.KeyID()
 			if err != nil {
-				return NewHTTPError("failed to compute key ID").Wrap(err)
+				return NewHTTPError("failed to compute key ID").
+					WithStatus(http.StatusInternalServerError).Wrap(err)
 			}
 
 			linkMb := ruler.GenerateInTotoLink(reports, body)
 
 			payloadBytes, err := json.Marshal(linkMb.Signed)
 			if err != nil {
-				return NewHTTPError("failed to marshal link payload").Wrap(err)
+				return NewHTTPError("failed to marshal link payload").
+					WithStatus(http.StatusInternalServerError).Wrap(err)
 			}
 
 			envelope, err := dsse.Sign(
@@ -329,7 +354,8 @@ func scanHandler(logger *zap.SugaredLogger, keypath string, schemaConfig ruler.S
 				dsse.SignWithSigners(signer),
 			)
 			if err != nil {
-				return NewHTTPError("could not sign in-toto link").Wrap(err)
+				return NewHTTPError("could not sign in-toto link").
+					WithStatus(http.StatusInternalServerError).Wrap(err)
 			}
 
 			for _, sig := range envelope.Signatures {
@@ -350,19 +376,20 @@ func scanHandler(logger *zap.SugaredLogger, keypath string, schemaConfig ruler.S
 
 		res, err := json.Marshal(payload)
 		if err != nil {
-			return NewHTTPError("failed to marshal JSON").Wrap(err)
+			return NewHTTPError("failed to marshal JSON").
+				WithStatus(http.StatusInternalServerError).Wrap(err)
+		}
+
+		formattedOutput, err := report.PrettyJSON(res)
+		if err != nil {
+			return NewHTTPError("failed to pretty format the JSON report").
+				WithStatus(http.StatusInternalServerError).Wrap(err)
 		}
 
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
-		formattedOutput, err := report.PrettyJSON(res)
-		if err != nil {
-			w.WriteHeader(http.StatusInternalServerError)
-			return NewHTTPError("failed to pretty format the JSON report").Wrap(err)
-		}
-		_, err = w.Write([]byte(string(formattedOutput) + "\n"))
-		if err != nil {
-			return WrapHTTPError(err)
+		if _, err := w.Write(append(formattedOutput, '\n')); err != nil {
+			logger.Errorf("Writing response failed: %v", err)
 		}
 		return nil
 	})
