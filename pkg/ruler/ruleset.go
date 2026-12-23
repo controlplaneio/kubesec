@@ -6,14 +6,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
-	"runtime"
 	"sort"
 	"strings"
 	"sync"
 
 	"github.com/thedevsaddam/gojsonq/v2"
 	"go.uber.org/zap"
-	"sigs.k8s.io/yaml"
 
 	"github.com/controlplaneio/kubesec/v2/pkg/rules"
 )
@@ -321,34 +319,13 @@ func NewRuleset(logger *zap.SugaredLogger, ruleIDs ...string) (*Ruleset, error) 
 func (rs *Ruleset) Run(fileName string, fileBytes []byte, schemaConfig SchemaConfig) ([]Report, error) {
 	reports := make([]Report, 0)
 
-	isJSON := json.Valid(fileBytes)
-	if isJSON {
-		report := rs.generateReport(fileName, fileBytes, schemaConfig)
+	err := decodeManifestBytes(fileBytes, func(data []byte) error {
+		report := rs.generateReport(fileName, data, schemaConfig)
 		reports = append(reports, report)
-	} else {
-		lineBreak := detectLineBreak(fileBytes)
-		bits := bytes.Split(fileBytes, []byte(lineBreak+"---"+lineBreak))
-		for i, d := range bits {
-			doc := bytes.TrimSpace(d)
-
-			// If empty or just a header
-			if len(doc) == 0 || (len(doc) == 3 && string(doc) == "---") {
-				// if we're at the end and there are no reports
-				if len(bits) == i+1 && len(reports) == 0 {
-					rs.logger.Debugf("empty and no records, erroring")
-					return nil, &InvalidInputError{}
-				}
-				rs.logger.Debugf("empty but still more docs, continuing")
-				continue
-			}
-
-			data, err := yaml.YAMLToJSON(doc)
-			if err != nil {
-				return reports, err
-			}
-			report := rs.generateReport(fileName, data, schemaConfig)
-			reports = append(reports, report)
-		}
+		return nil
+	})
+	if err != nil {
+		return reports, err
 	}
 
 	return reports, nil
@@ -568,12 +545,4 @@ func getObjectName(json []byte) string {
 	}
 
 	return object
-}
-
-func detectLineBreak(haystack []byte) string {
-	windowsLineEnding := bytes.Contains(haystack, []byte("\r\n"))
-	if windowsLineEnding && runtime.GOOS == "windows" {
-		return "\r\n"
-	}
-	return "\n"
 }
