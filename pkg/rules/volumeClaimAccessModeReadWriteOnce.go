@@ -2,37 +2,53 @@ package rules
 
 import (
 	"bytes"
-	"fmt"
-	"strings"
 
 	"github.com/thedevsaddam/gojsonq/v2"
 )
 
+func getVolumeClaimTemplates(data []byte) ([]interface{}, bool) {
+	raw := gojsonq.New().Reader(bytes.NewReader(data)).
+		From("spec.volumeClaimTemplates").Get()
+	if raw == nil {
+		return nil, true
+	}
+	claims, ok := raw.([]interface{})
+	if !ok {
+		return nil, false
+	}
+	return claims, true
+}
+
 func VolumeClaimAccessModeReadWriteOnce(json []byte) int {
-
-	volumeClaims := 0
-	// count all volumeClaimTemplates
-	volumeClaimTemplates := gojsonq.New().Reader(bytes.NewReader(json)).
-		From("spec.volumeClaimTemplates").
-		Only("spec")
-
-	volumeClaims += len(volumeClaimTemplates.([]interface{}))
+	claims, ok := getVolumeClaimTemplates(json)
+	if !ok {
+		return 0
+	}
 
 	// pass test if no PVCs are included in statefulset (which is legal)
-	if volumeClaims == 0 {
+	if len(claims) == 0 {
 		return 1
 	}
 
 	found := 0
-
-	data := gojsonq.New().Reader(bytes.NewReader(json)).
-		From("spec.volumeClaimTemplates").
-		Only("spec.accessModes")
-
-	paths, ok := data.([]interface{})
-	if ok && paths != nil {
-		if strings.Contains(fmt.Sprintf("%v", paths), "accessModes:[ReadWriteOnce]") {
-			found++
+	for _, rawClaim := range claims {
+		claim, ok := rawClaim.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		spec, ok := claim["spec"].(map[string]interface{})
+		if !ok {
+			continue
+		}
+		modes, ok := spec["accessModes"].([]interface{})
+		if !ok {
+			continue
+		}
+		for _, rawMode := range modes {
+			if mode, ok := rawMode.(string); ok && mode == "ReadWriteOnce" {
+				found++
+				break
+			}
 		}
 	}
 

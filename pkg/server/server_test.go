@@ -426,3 +426,36 @@ func TestScanHandlerInTotoSuccess(t *testing.T) {
 		t.Fatalf("expected 1 report and 1 signature, got %d reports and %d sigs", len(resp.Reports), len(resp.Link.Signatures))
 	}
 }
+
+func TestScanHandlerDeduplicatesRuleQueryParams(t *testing.T) {
+	mux := newMux(zap.NewNop().Sugar(), "", offlineSchemaConfig())
+
+	runScan := func(query string) ruler.Report {
+		t.Helper()
+		rec := newStatusCountingRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/scan"+query, strings.NewReader(testPodYAML))
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("query %s: got status %d, body=%s", query, rec.Code, rec.Body.String())
+		}
+		var reports []ruler.Report
+		if err := json.Unmarshal(rec.Body.Bytes(), &reports); err != nil {
+			t.Fatal(err)
+		}
+		if len(reports) != 1 {
+			t.Fatalf("expected 1 report, got %d", len(reports))
+		}
+		return reports[0]
+	}
+
+	single := runScan("?rule=ReadOnlyRootFilesystem")
+	repeated := runScan("?rule=ReadOnlyRootFilesystem&rule=ReadOnlyRootFilesystem&rule=ReadOnlyRootFilesystem")
+
+	if repeated.Score != single.Score {
+		t.Fatalf("repeated query param inflated score: got %d, want %d", repeated.Score, single.Score)
+	}
+	if len(repeated.Scoring.Passed) != len(single.Scoring.Passed) {
+		t.Fatalf("repeated query param duplicated passed entries: got %d, want %d",
+			len(repeated.Scoring.Passed), len(single.Scoring.Passed))
+	}
+}
