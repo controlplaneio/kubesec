@@ -2,6 +2,7 @@ package ruler
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,14 +10,51 @@ import (
 	"math"
 	"reflect"
 	"strconv"
+	"strings"
 
 	"go.yaml.in/yaml/v2"
 )
 
 const (
-	defaultMaxYAMLDepth = 128
-	defaultMaxListDepth = 8
+	defaultMaxYAMLDepth        = 128
+	defaultMaxListDepth        = 8
+	listEnvelopeBudgetHeadroom = 4096
 )
+
+// InputLimitError is returned when an input stream exceeds a configured
+// decoding or expansion resource budget.
+type InputLimitError struct {
+	Reason string
+}
+
+func (e *InputLimitError) Error() string {
+	return e.Reason
+}
+
+// DecodeLimits bounds decoding and List expansion work for a single scan.
+// Zero values mean unlimited for count/byte budgets, or safe defaults for
+// recursion depth limits.
+type DecodeLimits struct {
+	MaxDocuments int
+	MaxResources int
+	MaxYAMLDepth int
+	MaxListDepth int
+	MaxJSONBytes int64
+}
+
+func (l DecodeLimits) effectiveYAMLDepth() int {
+	if l.MaxYAMLDepth > 0 {
+		return l.MaxYAMLDepth
+	}
+	return defaultMaxYAMLDepth
+}
+
+func (l DecodeLimits) effectiveListDepth() int {
+	if l.MaxListDepth > 0 {
+		return l.MaxListDepth
+	}
+	return defaultMaxListDepth
+}
 
 var utf8BOM = []byte{0xEF, 0xBB, 0xBF}
 
@@ -35,15 +73,43 @@ var typedListItemKind = map[string]string{
 // decodeManifestBytes decodes a single or multi-document YAML or JSON stream
 // into individual normalized Kubernetes resource JSON payloads, expanding
 // Kubernetes List and typed *List resources in source order.
-func decodeManifestBytes(fileBytes []byte, emit func(jsonBytes []byte) error) error {
+func decodeManifestBytes(ctx context.Context, fileBytes []byte, limits DecodeLimits, emit func(jsonBytes []byte) error) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	trimmed := bytes.TrimSpace(bytes.TrimPrefix(fileBytes, utf8BOM))
 	if len(trimmed) == 0 {
 		return &InvalidInputError{}
 	}
 
 	var emitted int
+	var emittedJSONBytes int64
+	remainingJSONBytes := func() int64 {
+		if limits.MaxJSONBytes <= 0 {
+			return 0
+		}
+		return limits.MaxJSONBytes - emittedJSONBytes
+	}
 	emitTracked := func(raw []byte) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		emitted++
+		if limits.MaxResources > 0 && emitted > limits.MaxResources {
+			return &InputLimitError{
+				Reason: fmt.Sprintf("maximum resource count (%d) exceeded", limits.MaxResources),
+			}
+		}
+		emittedJSONBytes += int64(len(raw))
+		if limits.MaxJSONBytes > 0 && emittedJSONBytes > limits.MaxJSONBytes {
+			return &InputLimitError{
+				Reason: fmt.Sprintf("maximum decoded JSON size (%d bytes) exceeded", limits.MaxJSONBytes),
+			}
+		}
 		return emit(raw)
 	}
 
@@ -53,13 +119,13 @@ func decodeManifestBytes(fileBytes []byte, emit func(jsonBytes []byte) error) er
 	// JSON document followed by `---` YAML), fall back to the streaming YAML
 	// decoder without having emitted any partial results.
 	if trimmed[0] == '{' || trimmed[0] == '[' {
-		rawDocs, isJSONStream, err := tryDecodeJSONStream(trimmed)
+		rawDocs, isJSONStream, err := tryDecodeJSONStream(ctx, trimmed, limits)
 		if err != nil {
 			return err
 		}
 		if isJSONStream {
 			for _, raw := range rawDocs {
-				if err := emitJSONDocument(raw, 0, emitTracked); err != nil {
+				if err := emitJSONDocument(ctx, raw, 0, limits, remainingJSONBytes, emitTracked); err != nil {
 					return err
 				}
 			}
@@ -71,7 +137,14 @@ func decodeManifestBytes(fileBytes []byte, emit func(jsonBytes []byte) error) er
 	}
 
 	dec := yaml.NewDecoder(bytes.NewReader(trimmed))
+	var docCount int
+	maxYAMLDepth := limits.effectiveYAMLDepth()
+
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
 		var yamlDoc interface{}
 		err := dec.Decode(&yamlDoc)
 		if errors.Is(err, io.EOF) {
@@ -80,15 +153,37 @@ func decodeManifestBytes(fileBytes []byte, emit func(jsonBytes []byte) error) er
 		if err != nil {
 			return err
 		}
+
+		docCount++
+		if limits.MaxDocuments > 0 && docCount > limits.MaxDocuments {
+			return &InputLimitError{
+				Reason: fmt.Sprintf("maximum document count (%d) exceeded", limits.MaxDocuments),
+			}
+		}
+
 		if yamlDoc == nil {
 			continue
 		}
 
-		jsonVal, err := toJSONCompatible(yamlDoc, 0, defaultMaxYAMLDepth)
+		var est *jsonSizeEstimator
+		if limits.MaxJSONBytes > 0 {
+			rem := remainingJSONBytes()
+			if rem < 0 {
+				return &InputLimitError{
+					Reason: fmt.Sprintf("maximum decoded JSON size (%d bytes) exceeded", limits.MaxJSONBytes),
+				}
+			}
+			est = &jsonSizeEstimator{
+				budget:    rem + listEnvelopeBudgetHeadroom,
+				hardLimit: limits.MaxJSONBytes,
+			}
+		}
+
+		jsonVal, err := toJSONCompatible(ctx, yamlDoc, 0, maxYAMLDepth, est)
 		if err != nil {
 			return err
 		}
-		if err := emitDecodedValue(jsonVal, 0, emitTracked); err != nil {
+		if err := emitDecodedValue(ctx, jsonVal, 0, limits, remainingJSONBytes, emitTracked); err != nil {
 			return err
 		}
 	}
@@ -99,34 +194,102 @@ func decodeManifestBytes(fileBytes []byte, emit func(jsonBytes []byte) error) er
 	return nil
 }
 
-func tryDecodeJSONStream(data []byte) ([]json.RawMessage, bool, error) {
+func tryDecodeJSONStream(ctx context.Context, data []byte, limits DecodeLimits) ([]json.RawMessage, bool, error) {
 	dec := json.NewDecoder(bytes.NewReader(data))
+	maxDepth := limits.effectiveYAMLDepth()
 	var docs []json.RawMessage
+	var docCount int
 
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
+
 		var raw json.RawMessage
 		err := dec.Decode(&raw)
 		if errors.Is(err, io.EOF) {
 			return docs, true, nil
 		}
 		if err != nil {
+			var syntaxErr *json.SyntaxError
+			if errors.As(err, &syntaxErr) {
+				if strings.Contains(syntaxErr.Error(), "exceeded max depth") {
+					if depthErr := checkJSONDepth(data, maxDepth); depthErr != nil {
+						return nil, false, depthErr
+					}
+				}
+				return nil, false, nil
+			}
 			// Fall back to YAML streaming decoder on JSON syntax errors
 			// (e.g. YAML flow mappings or JSON followed by `---` YAML docs).
-			var syntaxErr *json.SyntaxError
-			if errors.As(err, &syntaxErr) || errors.Is(err, io.ErrUnexpectedEOF) {
+			if errors.Is(err, io.ErrUnexpectedEOF) {
 				return nil, false, nil
 			}
 			return nil, false, err
 		}
+
+		docCount++
+		if limits.MaxDocuments > 0 && docCount > limits.MaxDocuments {
+			return nil, false, &InputLimitError{
+				Reason: fmt.Sprintf("maximum document count (%d) exceeded", limits.MaxDocuments),
+			}
+		}
+
 		trimmed := bytes.TrimSpace(raw)
 		if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 			continue
+		}
+		if err := checkJSONDepth(trimmed, maxDepth); err != nil {
+			return nil, false, err
 		}
 		docs = append(docs, trimmed)
 	}
 }
 
-func emitJSONDocument(raw json.RawMessage, listDepth int, emit func([]byte) error) error {
+func checkJSONDepth(data []byte, maxDepth int) error {
+	if maxDepth <= 0 {
+		return nil
+	}
+	var depth int
+	inString := false
+	escaped := false
+	for _, b := range data {
+		if inString {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if b == '\\' {
+				escaped = true
+			} else if b == '"' {
+				inString = false
+			}
+			continue
+		}
+		switch b {
+		case '"':
+			inString = true
+		case '{', '[':
+			depth++
+			if depth > maxDepth {
+				return &InputLimitError{
+					Reason: fmt.Sprintf("maximum nesting depth (%d) exceeded", maxDepth),
+				}
+			}
+		case '}', ']':
+			if depth > 0 {
+				depth--
+			}
+		}
+	}
+	return nil
+}
+
+func emitJSONDocument(ctx context.Context, raw json.RawMessage, listDepth int, limits DecodeLimits, remainingJSONBytes func() int64, emit func([]byte) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return nil
@@ -145,7 +308,7 @@ func emitJSONDocument(raw json.RawMessage, listDepth int, emit func([]byte) erro
 				if rawVer, ok := fields["apiVersion"]; ok {
 					_ = json.Unmarshal(rawVer, &apiVersion)
 				}
-				return expandJSONList(apiVersion, kind, fields["items"], listDepth, emit)
+				return expandJSONList(ctx, apiVersion, kind, fields["items"], listDepth, limits, remainingJSONBytes, emit)
 			}
 		}
 	}
@@ -153,9 +316,12 @@ func emitJSONDocument(raw json.RawMessage, listDepth int, emit func([]byte) erro
 	return emit(trimmed)
 }
 
-func expandJSONList(apiVersion, kind string, rawItems json.RawMessage, listDepth int, emit func([]byte) error) error {
-	if listDepth >= defaultMaxListDepth {
-		return fmt.Errorf("maximum List nesting depth (%d) exceeded", defaultMaxListDepth)
+func expandJSONList(ctx context.Context, apiVersion, kind string, rawItems json.RawMessage, listDepth int, limits DecodeLimits, remainingJSONBytes func() int64, emit func([]byte) error) error {
+	maxListDepth := limits.effectiveListDepth()
+	if listDepth >= maxListDepth {
+		return &InputLimitError{
+			Reason: fmt.Sprintf("maximum List nesting depth (%d) exceeded", maxListDepth),
+		}
 	}
 
 	trimmedItems := bytes.TrimSpace(rawItems)
@@ -170,13 +336,15 @@ func expandJSONList(apiVersion, kind string, rawItems json.RawMessage, listDepth
 
 	expectedItemKind := typedListItemKind[kind]
 	for _, rawItem := range items {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
 		itemTrimmed := bytes.TrimSpace(rawItem)
 		if len(itemTrimmed) == 0 || itemTrimmed[0] != '{' {
 			return fmt.Errorf("invalid %s item: expected object", kind)
 		}
 
-		// Decode with UseNumber to preserve integer precision if we need to
-		// inspect/backfill kind or apiVersion on typed lists.
 		dec := json.NewDecoder(bytes.NewReader(itemTrimmed))
 		dec.UseNumber()
 		var itemObj map[string]interface{}
@@ -188,17 +356,17 @@ func expandJSONList(apiVersion, kind string, rawItems json.RawMessage, listDepth
 			if err := applyTypedListDefaults(itemObj, expectedItemKind, apiVersion); err != nil {
 				return err
 			}
-			itemBytes, err := json.Marshal(itemObj)
+			itemBytes, err := marshalBoundedJSON(itemObj, remainingJSONBytes(), limits.MaxJSONBytes)
 			if err != nil {
 				return err
 			}
-			if err := emitJSONDocument(itemBytes, listDepth+1, emit); err != nil {
+			if err := emitJSONDocument(ctx, itemBytes, listDepth+1, limits, remainingJSONBytes, emit); err != nil {
 				return err
 			}
 			continue
 		}
 
-		if err := emitJSONDocument(itemTrimmed, listDepth+1, emit); err != nil {
+		if err := emitJSONDocument(ctx, itemTrimmed, listDepth+1, limits, remainingJSONBytes, emit); err != nil {
 			return err
 		}
 	}
@@ -206,27 +374,33 @@ func expandJSONList(apiVersion, kind string, rawItems json.RawMessage, listDepth
 	return nil
 }
 
-func emitDecodedValue(val interface{}, listDepth int, emit func([]byte) error) error {
+func emitDecodedValue(ctx context.Context, val interface{}, listDepth int, limits DecodeLimits, remainingJSONBytes func() int64, emit func([]byte) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if val == nil {
 		return nil
 	}
 
 	if obj, ok := val.(map[string]interface{}); ok {
 		if kind, ok := obj["kind"].(string); ok && isExpandableListKind(kind) {
-			return expandMapList(obj, kind, listDepth, emit)
+			return expandMapList(ctx, obj, kind, listDepth, limits, remainingJSONBytes, emit)
 		}
 	}
 
-	data, err := json.Marshal(val)
+	data, err := marshalBoundedJSON(val, remainingJSONBytes(), limits.MaxJSONBytes)
 	if err != nil {
 		return err
 	}
 	return emit(data)
 }
 
-func expandMapList(obj map[string]interface{}, kind string, listDepth int, emit func([]byte) error) error {
-	if listDepth >= defaultMaxListDepth {
-		return fmt.Errorf("maximum List nesting depth (%d) exceeded", defaultMaxListDepth)
+func expandMapList(ctx context.Context, obj map[string]interface{}, kind string, listDepth int, limits DecodeLimits, remainingJSONBytes func() int64, emit func([]byte) error) error {
+	maxListDepth := limits.effectiveListDepth()
+	if listDepth >= maxListDepth {
+		return &InputLimitError{
+			Reason: fmt.Sprintf("maximum List nesting depth (%d) exceeded", maxListDepth),
+		}
 	}
 
 	rawItems, exists := obj["items"]
@@ -243,6 +417,9 @@ func expandMapList(obj map[string]interface{}, kind string, listDepth int, emit 
 	expectedItemKind := typedListItemKind[kind]
 
 	for _, item := range items {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		itemObj, ok := item.(map[string]interface{})
 		if !ok {
 			return fmt.Errorf("invalid %s item: expected object", kind)
@@ -252,7 +429,7 @@ func expandMapList(obj map[string]interface{}, kind string, listDepth int, emit 
 				return err
 			}
 		}
-		if err := emitDecodedValue(itemObj, listDepth+1, emit); err != nil {
+		if err := emitDecodedValue(ctx, itemObj, listDepth+1, limits, remainingJSONBytes, emit); err != nil {
 			return err
 		}
 	}
@@ -290,14 +467,83 @@ func applyTypedListDefaults(itemObj map[string]interface{}, expectedKind, listAP
 	return nil
 }
 
-func toJSONCompatible(yamlObj interface{}, depth, maxDepth int) (interface{}, error) {
+type jsonSizeEstimator struct {
+	used      int64
+	budget    int64
+	hardLimit int64
+}
+
+func (e *jsonSizeEstimator) add(n int64) error {
+	if e == nil || e.budget <= 0 {
+		return nil
+	}
+	e.used += n
+	if e.used > e.budget {
+		return &InputLimitError{
+			Reason: fmt.Sprintf("maximum decoded JSON size (%d bytes) exceeded", e.hardLimit),
+		}
+	}
+	return nil
+}
+
+type limitedJSONBuffer struct {
+	buf       bytes.Buffer
+	limit     int64
+	hardLimit int64
+}
+
+func (b *limitedJSONBuffer) Write(p []byte) (int, error) {
+	if int64(b.buf.Len())+int64(len(p)) > b.limit {
+		return 0, &InputLimitError{
+			Reason: fmt.Sprintf("maximum decoded JSON size (%d bytes) exceeded", b.hardLimit),
+		}
+	}
+	return b.buf.Write(p)
+}
+
+func marshalBoundedJSON(val interface{}, remaining, hardLimit int64) ([]byte, error) {
+	if hardLimit <= 0 {
+		return json.Marshal(val)
+	}
+	if remaining < 0 {
+		return nil, &InputLimitError{
+			Reason: fmt.Sprintf("maximum decoded JSON size (%d bytes) exceeded", hardLimit),
+		}
+	}
+	// json.NewEncoder appends a trailing '\n', so allow 1 extra byte during write.
+	lb := &limitedJSONBuffer{
+		limit:     remaining + 1,
+		hardLimit: hardLimit,
+	}
+	if err := json.NewEncoder(lb).Encode(val); err != nil {
+		return nil, err
+	}
+	out := bytes.TrimSuffix(lb.buf.Bytes(), []byte("\n"))
+	if int64(len(out)) > remaining {
+		return nil, &InputLimitError{
+			Reason: fmt.Sprintf("maximum decoded JSON size (%d bytes) exceeded", hardLimit),
+		}
+	}
+	return out, nil
+}
+
+func toJSONCompatible(ctx context.Context, yamlObj interface{}, depth, maxDepth int, est *jsonSizeEstimator) (interface{}, error) {
 	if depth > maxDepth {
-		return nil, fmt.Errorf("maximum YAML nesting depth (%d) exceeded", maxDepth)
+		return nil, &InputLimitError{
+			Reason: fmt.Sprintf("maximum YAML nesting depth (%d) exceeded", maxDepth),
+		}
 	}
 
 	switch typed := yamlObj.(type) {
 	case map[interface{}]interface{}:
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if err := est.add(2); err != nil {
+			return nil, err
+		}
 		strMap := make(map[string]interface{}, len(typed))
+		first := true
 		for k, v := range typed {
 			keyString, err := yamlKeyToString(k, v)
 			if err != nil {
@@ -306,7 +552,15 @@ func toJSONCompatible(yamlObj interface{}, depth, maxDepth int) (interface{}, er
 			if _, exists := strMap[keyString]; exists {
 				return nil, fmt.Errorf("duplicate key %q after string conversion", keyString)
 			}
-			convertedVal, err := toJSONCompatible(v, depth+1, maxDepth)
+			charge := int64(len(keyString)) + 3
+			if !first {
+				charge++
+			}
+			first = false
+			if err := est.add(charge); err != nil {
+				return nil, err
+			}
+			convertedVal, err := toJSONCompatible(ctx, v, depth+1, maxDepth, est)
 			if err != nil {
 				return nil, err
 			}
@@ -314,9 +568,24 @@ func toJSONCompatible(yamlObj interface{}, depth, maxDepth int) (interface{}, er
 		}
 		return strMap, nil
 	case map[string]interface{}:
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if err := est.add(2); err != nil {
+			return nil, err
+		}
 		strMap := make(map[string]interface{}, len(typed))
+		first := true
 		for k, v := range typed {
-			convertedVal, err := toJSONCompatible(v, depth+1, maxDepth)
+			charge := int64(len(k)) + 3
+			if !first {
+				charge++
+			}
+			first = false
+			if err := est.add(charge); err != nil {
+				return nil, err
+			}
+			convertedVal, err := toJSONCompatible(ctx, v, depth+1, maxDepth, est)
 			if err != nil {
 				return nil, err
 			}
@@ -324,21 +593,48 @@ func toJSONCompatible(yamlObj interface{}, depth, maxDepth int) (interface{}, er
 		}
 		return strMap, nil
 	case []interface{}:
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if err := est.add(2); err != nil {
+			return nil, err
+		}
 		arr := make([]interface{}, len(typed))
 		for i, v := range typed {
-			convertedVal, err := toJSONCompatible(v, depth+1, maxDepth)
+			if i > 0 {
+				if err := est.add(1); err != nil {
+					return nil, err
+				}
+			}
+			convertedVal, err := toJSONCompatible(ctx, v, depth+1, maxDepth, est)
 			if err != nil {
 				return nil, err
 			}
 			arr[i] = convertedVal
 		}
 		return arr, nil
+	case string:
+		if err := est.add(int64(len(typed)) + 2); err != nil {
+			return nil, err
+		}
+		return typed, nil
+	case bool, nil:
+		if err := est.add(4); err != nil {
+			return nil, err
+		}
+		return typed, nil
 	case float64:
 		if math.IsNaN(typed) || math.IsInf(typed, 0) {
 			return nil, fmt.Errorf("unsupported non-finite float value: %v", typed)
 		}
+		if err := est.add(1); err != nil {
+			return nil, err
+		}
 		return typed, nil
 	default:
+		if err := est.add(1); err != nil {
+			return nil, err
+		}
 		return typed, nil
 	}
 }
