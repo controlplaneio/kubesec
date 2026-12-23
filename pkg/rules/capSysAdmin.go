@@ -1,9 +1,6 @@
 package rules
 
 import (
-	"fmt"
-	"strings"
-
 	"github.com/thedevsaddam/gojsonq/v2"
 )
 
@@ -20,7 +17,7 @@ func CapSysAdmin(json []byte) int {
 				return res
 			}
 
-			if strings.Contains(fmt.Sprintf("%v", value), "SYS_ADMIN") {
+			if hasCapability(value, true, true, "SYS_ADMIN", "ALL") {
 				res.valid = true
 				return res
 			}

@@ -1,9 +1,6 @@
 package rules
 
 import (
-	"fmt"
-	"strings"
-
 	"github.com/thedevsaddam/gojsonq/v2"
 )
 
@@ -20,7 +17,7 @@ func CapDropAll(json []byte) int {
 				return res
 			}
 
-			if strings.Contains(strings.ToUpper(fmt.Sprintf("%v", value)), "ALL") {
+			if hasCapability(value, false, false, "ALL") {
 				res.valid = true
 			}
 
