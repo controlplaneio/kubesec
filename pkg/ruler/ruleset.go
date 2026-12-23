@@ -291,9 +291,15 @@ func NewRuleset(logger *zap.SugaredLogger, ruleIDs ...string) (*Ruleset, error) 
 
 	var filteredRules []Rule
 	var invalidIDs []string
+	seen := make(map[string]struct{}, len(ruleIDs))
 
-	// Validate requested rules
+	// Validate and deduplicate requested rules while preserving order
 	for _, id := range ruleIDs {
+		if _, duplicate := seen[id]; duplicate {
+			continue
+		}
+		seen[id] = struct{}{}
+
 		if rule, exists := availableRules[id]; exists {
 			filteredRules = append(filteredRules, rule)
 		} else {

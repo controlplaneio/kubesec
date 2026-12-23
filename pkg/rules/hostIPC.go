@@ -11,7 +11,7 @@ func HostIPC(json []byte) int {
 	res := gojsonq.New().Reader(bytes.NewReader(json)).
 		From(spec + ".hostIPC").Get()
 
-	if res != nil && res.(bool) {
+	if enabled, ok := res.(bool); ok && enabled {
 		return 1
 	}
 

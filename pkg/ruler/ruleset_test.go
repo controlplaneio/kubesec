@@ -498,3 +498,99 @@ spec:
 		})
 	}
 }
+
+func TestNewRulesetDeduplicatesRuleIDs(t *testing.T) {
+	t.Run("duplicate positive and negative rule IDs do not inflate score", func(t *testing.T) {
+		manifest := []byte(`
+apiVersion: v1
+kind: Pod
+metadata:
+  name: dedup-pod
+spec:
+  hostNetwork: true
+  containers:
+    - name: app
+      image: nginx:1.25
+      securityContext:
+        readOnlyRootFilesystem: true
+`)
+		cfg := NewDefaultSchemaConfig()
+		cfg.DisableValidation = true
+
+		rsSingle, err := NewRuleset(zap.NewNop().Sugar(), "ReadOnlyRootFilesystem", "HostNetwork")
+		if err != nil {
+			t.Fatal(err)
+		}
+		rsDup, err := NewRuleset(
+			zap.NewNop().Sugar(),
+			"ReadOnlyRootFilesystem",
+			"HostNetwork",
+			"ReadOnlyRootFilesystem",
+			"ReadOnlyRootFilesystem",
+			"HostNetwork",
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if len(rsDup.Rules) != 2 {
+			t.Fatalf("got %d rules, want 2", len(rsDup.Rules))
+		}
+		if rsDup.Rules[0].ID != "ReadOnlyRootFilesystem" || rsDup.Rules[1].ID != "HostNetwork" {
+			t.Fatalf("order not preserved: got %q, %q", rsDup.Rules[0].ID, rsDup.Rules[1].ID)
+		}
+
+		repSingle, err := rsSingle.Run("pod.yaml", manifest, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		repDup, err := rsDup.Run("pod.yaml", manifest, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if repDup[0].Score != repSingle[0].Score {
+			t.Fatalf("duplicate rules inflated score: got %d, want %d", repDup[0].Score, repSingle[0].Score)
+		}
+		if len(repDup[0].Scoring.Passed) != 1 || len(repDup[0].Scoring.Critical) != 1 {
+			t.Fatalf("expected 1 passed and 1 critical, got %d passed and %d critical",
+				len(repDup[0].Scoring.Passed), len(repDup[0].Scoring.Critical))
+		}
+	})
+
+	t.Run("duplicate invalid rule IDs reported once", func(t *testing.T) {
+		_, err := NewRuleset(zap.NewNop().Sugar(), "BogusRule", "HostNetwork", "BogusRule", "OtherBogus")
+		if err == nil {
+			t.Fatal("expected error for invalid rule IDs")
+		}
+		want := "invalid rule IDs requested: BogusRule, OtherBogus"
+		if err.Error() != want {
+			t.Fatalf("got %q, want %q", err.Error(), want)
+		}
+	})
+}
+
+func TestRulesetRunNoSchemaValidationMalformedFieldTypesDoNotPanic(t *testing.T) {
+	cfg := NewDefaultSchemaConfig()
+	cfg.DisableValidation = true
+
+	rs, err := NewRuleset(zap.NewNop().Sugar())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	manifests := []string{
+		`{"apiVersion":"v1","kind":"Pod","metadata":{"name":"bad-pod"},"spec":{"hostNetwork":"true","hostPID":1,"hostIPC":[],"containers":[{"name":"a","securityContext":{"privileged":"yes","capabilities":{"add":123,"drop":"ALL"}}}]}}`,
+		`{"apiVersion":"apps/v1","kind":"StatefulSet","metadata":{"name":"bad-sts"},"spec":{"volumeClaimTemplates":"bad"}}`,
+	}
+
+	for _, m := range manifests {
+		reports, err := rs.Run("malformed.json", []byte(m), cfg)
+		if err != nil {
+			t.Fatalf("unexpected error on %s: %v", m, err)
+		}
+		if len(reports) != 1 {
+			t.Fatalf("expected 1 report, got %d", len(reports))
+		}
+	}
+}
