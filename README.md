@@ -223,7 +223,10 @@ kubesec print-rules --format table
       "Pod",
       "Deployment",
       "StatefulSet",
-      "DaemonSet"
+      "DaemonSet",
+      "ReplicaSet",
+      "Job",
+      "CronJob"
     ],
     "points": -7,
     "advise": 0

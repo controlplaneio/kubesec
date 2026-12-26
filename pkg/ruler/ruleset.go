@@ -37,7 +37,7 @@ func NewRuleset(logger *zap.SugaredLogger, ruleIDs ...string) (*Ruleset, error) 
 			ID:        "HostNetwork",
 			Selector:  ".spec .hostNetwork == true",
 			Reason:    "Sharing the host's network namespace permits processes in the pod to communicate with processes bound to the host's loopback adapter",
-			Kinds:     []string{"Pod", "Deployment", "StatefulSet", "DaemonSet"},
+			Kinds:     []string{"Pod", "Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "Job", "CronJob"},
 			Points:    -9,
 		},
 		{
@@ -45,7 +45,7 @@ func NewRuleset(logger *zap.SugaredLogger, ruleIDs ...string) (*Ruleset, error) 
 			ID:        "HostPID",
 			Selector:  ".spec .hostPID == true",
 			Reason:    "Sharing the host's PID namespace allows visibility of processes on the host, potentially leaking information such as environment variables and configuration",
-			Kinds:     []string{"Pod", "Deployment", "StatefulSet", "DaemonSet"},
+			Kinds:     []string{"Pod", "Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "Job", "CronJob"},
 			Points:    -9,
 		},
 		{
@@ -53,7 +53,7 @@ func NewRuleset(logger *zap.SugaredLogger, ruleIDs ...string) (*Ruleset, error) 
 			ID:        "HostIPC",
 			Selector:  ".spec .hostIPC == true",
 			Reason:    "Sharing the host's IPC namespace allows container processes to communicate with processes on the host",
-			Kinds:     []string{"Pod", "Deployment", "StatefulSet", "DaemonSet"},
+			Kinds:     []string{"Pod", "Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "Job", "CronJob"},
 			Points:    -9,
 		},
 		{
@@ -61,7 +61,7 @@ func NewRuleset(logger *zap.SugaredLogger, ruleIDs ...string) (*Ruleset, error) 
 			ID:        "ReadOnlyRootFilesystem",
 			Selector:  "containers[] .securityContext .readOnlyRootFilesystem == true",
 			Reason:    "An immutable root filesystem can prevent malicious binaries being added to PATH and increase attack cost",
-			Kinds:     []string{"Pod", "Deployment", "StatefulSet", "DaemonSet"},
+			Kinds:     []string{"Pod", "Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "Job", "CronJob"},
 			Points:    1,
 			Advise:    3,
 		},
@@ -70,7 +70,7 @@ func NewRuleset(logger *zap.SugaredLogger, ruleIDs ...string) (*Ruleset, error) 
 			ID:        "RunAsNonRoot",
 			Selector:  ".spec, .spec.containers[] | .securityContext .runAsNonRoot == true",
 			Reason:    "Force the running image to run as a non-root user to ensure least privilege",
-			Kinds:     []string{"Pod", "Deployment", "StatefulSet", "DaemonSet"},
+			Kinds:     []string{"Pod", "Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "Job", "CronJob"},
 			Points:    1,
 			Advise:    10,
 		},
@@ -79,7 +79,7 @@ func NewRuleset(logger *zap.SugaredLogger, ruleIDs ...string) (*Ruleset, error) 
 			ID:        "RunAsUser",
 			Selector:  ".spec, .spec.containers[] | .securityContext .runAsUser -gt 10000",
 			Reason:    "Run as a high-UID user to avoid conflicts with the host's users",
-			Kinds:     []string{"Pod", "Deployment", "StatefulSet", "DaemonSet"},
+			Kinds:     []string{"Pod", "Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "Job", "CronJob"},
 			Points:    1,
 			Advise:    4,
 		},
@@ -88,7 +88,7 @@ func NewRuleset(logger *zap.SugaredLogger, ruleIDs ...string) (*Ruleset, error) 
 			ID:        "RunAsGroup",
 			Selector:  ".spec, .spec.containers[] | .securityContext .runAsGroup -gt 10000",
 			Reason:    "Run as a high-UID group to avoid conflicts with the host's groups",
-			Kinds:     []string{"Pod", "Deployment", "StatefulSet", "DaemonSet"},
+			Kinds:     []string{"Pod", "Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "Job", "CronJob"},
 			Points:    1,
 			Advise:    4,
 		},
@@ -97,7 +97,7 @@ func NewRuleset(logger *zap.SugaredLogger, ruleIDs ...string) (*Ruleset, error) 
 			ID:        "Privileged",
 			Selector:  "containers[] .securityContext .privileged == true",
 			Reason:    "Privileged containers can allow almost completely unrestricted host access",
-			Kinds:     []string{"Pod", "Deployment", "StatefulSet", "DaemonSet"},
+			Kinds:     []string{"Pod", "Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "Job", "CronJob"},
 			Points:    -30,
 		},
 		{
@@ -105,7 +105,7 @@ func NewRuleset(logger *zap.SugaredLogger, ruleIDs ...string) (*Ruleset, error) 
 			ID:        "CapSysAdmin",
 			Selector:  "containers[] .securityContext .capabilities .add == SYS_ADMIN",
 			Reason:    "CAP_SYS_ADMIN is the most privileged capability and should always be avoided",
-			Kinds:     []string{"Pod", "Deployment", "StatefulSet", "DaemonSet"},
+			Kinds:     []string{"Pod", "Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "Job", "CronJob"},
 			Points:    -30,
 		},
 		{
@@ -113,7 +113,7 @@ func NewRuleset(logger *zap.SugaredLogger, ruleIDs ...string) (*Ruleset, error) 
 			ID:        "CapDropAny",
 			Selector:  "containers[] .securityContext .capabilities .drop",
 			Reason:    "Reducing kernel capabilities available to a container limits its attack surface",
-			Kinds:     []string{"Pod", "Deployment", "StatefulSet", "DaemonSet"},
+			Kinds:     []string{"Pod", "Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "Job", "CronJob"},
 			Points:    1,
 		},
 		{
@@ -121,7 +121,7 @@ func NewRuleset(logger *zap.SugaredLogger, ruleIDs ...string) (*Ruleset, error) 
 			ID:        "CapDropAll",
 			Selector:  "containers[] .securityContext .capabilities .drop | index(\"ALL\")",
 			Reason:    "Drop all capabilities and add only those required to reduce syscall attack surface",
-			Kinds:     []string{"Pod", "Deployment", "StatefulSet", "DaemonSet"},
+			Kinds:     []string{"Pod", "Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "Job", "CronJob"},
 			Points:    1,
 		},
 		{
@@ -129,7 +129,7 @@ func NewRuleset(logger *zap.SugaredLogger, ruleIDs ...string) (*Ruleset, error) 
 			ID:        "DockerSock",
 			Selector:  "volumes[] .hostPath .path == /var/run/docker.sock",
 			Reason:    "Mounting the docker.socket leaks information about other containers and can allow container breakout",
-			Kinds:     []string{"Pod", "Deployment", "StatefulSet", "DaemonSet"},
+			Kinds:     []string{"Pod", "Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "Job", "CronJob"},
 			Points:    -9,
 		},
 		{
@@ -137,7 +137,7 @@ func NewRuleset(logger *zap.SugaredLogger, ruleIDs ...string) (*Ruleset, error) 
 			ID:        "ProcMount",
 			Selector:  "volumes[] .hostPath .path == /proc",
 			Reason:    "Mounting the proc directory from the host system into a container gives access to information about other containers running on the same host and can allow container breakout",
-			Kinds:     []string{"Pod", "Deployment", "StatefulSet", "DaemonSet"},
+			Kinds:     []string{"Pod", "Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "Job", "CronJob"},
 			Points:    -9,
 		},
 		{
@@ -145,7 +145,7 @@ func NewRuleset(logger *zap.SugaredLogger, ruleIDs ...string) (*Ruleset, error) 
 			ID:        "RequestsCPU",
 			Selector:  "containers[] .resources .requests .cpu",
 			Reason:    "Enforcing CPU requests aids a fair balancing of resources across the cluster",
-			Kinds:     []string{"Pod", "Deployment", "StatefulSet", "DaemonSet"},
+			Kinds:     []string{"Pod", "Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "Job", "CronJob"},
 			Points:    1,
 		},
 		{
@@ -153,7 +153,7 @@ func NewRuleset(logger *zap.SugaredLogger, ruleIDs ...string) (*Ruleset, error) 
 			ID:        "LimitsCPU",
 			Selector:  "containers[] .resources .limits .cpu",
 			Reason:    "Enforcing CPU limits prevents DOS via resource exhaustion",
-			Kinds:     []string{"Pod", "Deployment", "StatefulSet", "DaemonSet"},
+			Kinds:     []string{"Pod", "Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "Job", "CronJob"},
 			Points:    1,
 		},
 		{
@@ -161,7 +161,7 @@ func NewRuleset(logger *zap.SugaredLogger, ruleIDs ...string) (*Ruleset, error) 
 			ID:        "RequestsMemory",
 			Selector:  "containers[] .resources .requests .memory",
 			Reason:    "Enforcing memory requests aids a fair balancing of resources across the cluster",
-			Kinds:     []string{"Pod", "Deployment", "StatefulSet", "DaemonSet"},
+			Kinds:     []string{"Pod", "Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "Job", "CronJob"},
 			Points:    1,
 		},
 		{
@@ -169,7 +169,7 @@ func NewRuleset(logger *zap.SugaredLogger, ruleIDs ...string) (*Ruleset, error) 
 			ID:        "LimitsMemory",
 			Selector:  "containers[] .resources .limits .memory",
 			Reason:    "Enforcing memory limits prevents DOS via resource exhaustion",
-			Kinds:     []string{"Pod", "Deployment", "StatefulSet", "DaemonSet"},
+			Kinds:     []string{"Pod", "Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "Job", "CronJob"},
 			Points:    1,
 		},
 		{
@@ -177,7 +177,7 @@ func NewRuleset(logger *zap.SugaredLogger, ruleIDs ...string) (*Ruleset, error) 
 			ID:        "ServiceAccountName",
 			Selector:  ".spec .serviceAccountName",
 			Reason:    "Service accounts restrict Kubernetes API access and should be configured with least privilege",
-			Kinds:     []string{"Pod", "Deployment", "StatefulSet", "DaemonSet"},
+			Kinds:     []string{"Pod", "Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "Job", "CronJob"},
 			Points:    3,
 		},
 		{
@@ -185,7 +185,7 @@ func NewRuleset(logger *zap.SugaredLogger, ruleIDs ...string) (*Ruleset, error) 
 			ID:        "HostAliases",
 			Selector:  ".spec .hostAliases",
 			Reason:    "Managing /etc/hosts aliases can prevent the container from modifying the file after a pod's containers have already been started. DNS should be managed by the orchestrator",
-			Kinds:     []string{"Pod", "Deployment", "StatefulSet", "DaemonSet"},
+			Kinds:     []string{"Pod", "Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "Job", "CronJob"},
 			Points:    -3,
 		},
 		{
@@ -193,7 +193,7 @@ func NewRuleset(logger *zap.SugaredLogger, ruleIDs ...string) (*Ruleset, error) 
 			ID:        "SeccompAny",
 			Selector:  ".spec .securityContext .seccompProfile .type | .spec .containers[] .securityContext .seccompProfile .type | .spec .initContainers[] .securityContext .seccompProfile .type | .spec .ephemeralContainers[] .securityContext .seccompProfile .type",
 			Reason:    "Seccomp profiles set minimum privilege and secure against unknown threats",
-			Kinds:     []string{"Pod", "Deployment", "StatefulSet", "DaemonSet"},
+			Kinds:     []string{"Pod", "Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "Job", "CronJob"},
 			Points:    1,
 		},
 		{
@@ -201,7 +201,7 @@ func NewRuleset(logger *zap.SugaredLogger, ruleIDs ...string) (*Ruleset, error) 
 			ID:        "SeccompUnconfined",
 			Selector:  ".spec .securityContext .seccompProfile .type | .spec .containers[] .securityContext .seccompProfile .type | .spec .initContainers[] .securityContext .seccompProfile .type | .spec .ephemeralContainers[] .securityContext .seccompProfile .type",
 			Reason:    "Unconfined Seccomp profiles have full system call access",
-			Kinds:     []string{"Pod", "Deployment", "StatefulSet", "DaemonSet"},
+			Kinds:     []string{"Pod", "Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "Job", "CronJob"},
 			Points:    -1,
 		},
 		{
@@ -209,7 +209,7 @@ func NewRuleset(logger *zap.SugaredLogger, ruleIDs ...string) (*Ruleset, error) 
 			ID:        "ApparmorAny",
 			Selector:  ".spec .securityContext .appArmorProfile .type | .spec .containers[] .securityContext .appArmorProfile .type | .spec .initContainers[] .securityContext .appArmorProfile .type | .spec .ephemeralContainers[] .securityContext .appArmorProfile .type",
 			Reason:    "Well defined AppArmor policies may provide greater protection from unknown threats.",
-			Kinds:     []string{"Pod", "Deployment", "StatefulSet", "DaemonSet"},
+			Kinds:     []string{"Pod", "Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "Job", "CronJob"},
 			Points:    3,
 		},
 		{
@@ -217,7 +217,7 @@ func NewRuleset(logger *zap.SugaredLogger, ruleIDs ...string) (*Ruleset, error) 
 			ID:        "ApparmorUnconfined",
 			Selector:  ".spec .securityContext .appArmorProfile .type | .spec .containers[] .securityContext .appArmorProfile .type | .spec .initContainers[] .securityContext .appArmorProfile .type | .spec .ephemeralContainers[] .securityContext .appArmorProfile .type",
 			Reason:    "Unconfined AppArmor profiles disable AppArmor enforcement on the workloads",
-			Kinds:     []string{"Pod", "Deployment", "StatefulSet", "DaemonSet"},
+			Kinds:     []string{"Pod", "Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "Job", "CronJob"},
 			Points:    -1,
 		},
 		{
@@ -241,7 +241,7 @@ func NewRuleset(logger *zap.SugaredLogger, ruleIDs ...string) (*Ruleset, error) 
 			ID:        "AllowPrivilegeEscalation",
 			Selector:  "containers[] .securityContext .allowPrivilegeEscalation == true",
 			Reason:    "Ensure a non-root process can not gain more privileges",
-			Kinds:     []string{"Pod", "Deployment", "StatefulSet", "DaemonSet"},
+			Kinds:     []string{"Pod", "Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "Job", "CronJob"},
 			Points:    -7,
 		},
 		{
@@ -249,7 +249,7 @@ func NewRuleset(logger *zap.SugaredLogger, ruleIDs ...string) (*Ruleset, error) 
 			ID:        "AutomountServiceAccountToken",
 			Selector:  ".spec .automountServiceAccountToken == false",
 			Reason:    "Disabling the automounting of Service Account Token reduces the attack surface of the API server",
-			Kinds:     []string{"Pod", "Deployment", "StatefulSet", "DaemonSet"},
+			Kinds:     []string{"Pod", "Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "Job", "CronJob"},
 			Points:    1,
 		},
 		{
@@ -257,7 +257,7 @@ func NewRuleset(logger *zap.SugaredLogger, ruleIDs ...string) (*Ruleset, error) 
 			ID:        "HostUsers",
 			Selector:  ".spec .hostUsers == false",
 			Reason:    "A user namespace for a Pod is enabled by setting the hostUsers field of Pod .spec, which can prevent various attacks",
-			Kinds:     []string{"Pod", "Deployment", "StatefulSet", "DaemonSet"},
+			Kinds:     []string{"Pod", "Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "Job", "CronJob"},
 			Points:    1,
 		},
 		{
